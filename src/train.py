@@ -1,323 +1,180 @@
+"""Five-fold cross-validation training loop."""
+
 import time
-import pickle
-import json
-import shutil
+
 import numpy as np
+import pandas as pd
 import torch
 import torch.optim as optim
-import matplotlib.pyplot as plt
 from torch.utils.data import DataLoader
-from src.config import CONFIG, DEVICE, OUTPUT_DIR
-from src.dataset import PK_Dataset, collate_fn
-from src.model import build_model
-from src.loss import PINN_PK_Loss
-from src.utils import compute_metrics, predict_fold
+
+from src.config import CONFIG, OUTPUT_DIR, PK_NAMES
+from src.dataset import PKDataset, collate_fn
+from src.loss import PINNLoss
+from src.model import PINNTwoCompartment
+from src.utils import EarlyStopping, compute_metrics, predict
 
 
-# Early stopping with best-weight restore
-class EarlyStopping:
-    def __init__(self, patience=50, min_delta=1e-6):
-        self.patience     = patience
-        self.min_delta    = min_delta
-        self.best_loss    = None
-        self.counter      = 0
-        self.best_weights = None
-        self.early_stop   = False
-
-    def __call__(self, val_loss, model):
-        if (self.best_loss is None or
-                val_loss < self.best_loss - self.min_delta):
-            self.best_loss    = val_loss
-            self.counter      = 0
-            self.best_weights = {k: v.cpu().clone()
-                                 for k, v in model.state_dict().items()}
-        else:
-            self.counter += 1
-            if self.counter >= self.patience:
-                self.early_stop = True
-                if self.best_weights:
-                    model.load_state_dict(self.best_weights)
+def _loaders(df_norm, df_orig, ids, shuffle):
+    ds = PKDataset(df_norm[df_norm["ID"].isin(ids)],
+                   df_orig[df_orig["ID"].isin(ids)])
+    return DataLoader(ds, batch_size=CONFIG["batch_size"], shuffle=shuffle,
+                      collate_fn=collate_fn, num_workers=0)
 
 
-# Single training epoch
-def train_epoch(model, loader, criterion, optimizer, scaler_amt, scaler_dv):
+@torch.no_grad()
+def median_pk(model, loader, device):
+    """Median of the predicted PK parameters across the loader's patients."""
+    model.eval()
+    vals = []
+    for batch in loader:
+        cl, v1, q, v2, *_ = model.predict_pk_params(batch["covariates"].to(device))
+        vals.append(torch.stack([cl, v1, q, v2], dim=1).cpu())
+    return torch.cat(vals).median(dim=0).values.numpy()
+
+
+def train_one_epoch(model, loader, criterion, optimizer, scalers, device):
     model.train()
-    tot = dat = phy = par = 0
-
-    amt_std  = torch.tensor(scaler_amt.scale_[0], dtype=torch.float32, device=DEVICE)
-    amt_mean = torch.tensor(scaler_amt.mean_[0],  dtype=torch.float32, device=DEVICE)
+    amt_std = torch.tensor(scalers["amt"].scale_[0], dtype=torch.float32, device=device)
+    amt_mean = torch.tensor(scalers["amt"].mean_[0], dtype=torch.float32, device=device)
+    totals = np.zeros(4)
 
     for batch in loader:
-        tn       = batch['times_norm'].to(DEVICE)
-        an       = batch['amts_norm'].to(DEVICE)
-        dn       = batch['dvs_norm'].to(DEVICE)
-        to_      = batch['times_orig'].to(DEVICE)
-        dm_n     = batch['demographics_norm'].to(DEVICE)
-        mask     = batch['masks'].to(DEVICE)
-        obs_mask = batch['obs_mask'].to(DEVICE)
-
-        amt_orig = an * amt_std + amt_mean
+        tn = batch["times_norm"].to(device)
+        an = batch["amts_norm"].to(device)
+        dv = batch["dvs_norm"].to(device)
+        to = batch["times_orig"].to(device)
+        cov = batch["covariates"].to(device)
+        mask = batch["masks"].to(device) * batch["obs_mask"].to(device)
 
         optimizer.zero_grad()
-        pred = model(tn, an, dm_n)
-
-        # Combine padding mask and observation mask
-        combined_mask = mask * obs_mask
-        pred_masked   = pred * combined_mask
-        dvs_masked    = dn   * combined_mask
-
-        loss, ld, lp, lr = criterion(
-            pred_masked, dvs_masked,
-            model, to_, amt_orig, dm_n, scaler_dv)
-
+        pred = model(tn, an, cov)
+        loss, ld, lp, lpar = criterion(
+            pred * mask, dv * mask, model, to,
+            an * amt_std + amt_mean, cov, scalers["dv"], mask)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), CONFIG["grad_clip"])
         optimizer.step()
+        totals += np.array([loss.item(), ld.item(), lp.item(), lpar.item()])
 
-        tot += loss.item(); dat += ld.item()
-        phy += lp.item();   par += lr.item()
-
-    n = len(loader)
-    return tot / n, dat / n, phy / n, par / n
+    return totals / len(loader)
 
 
-# Single validation epoch
-def evaluate_epoch(model, loader, scaler_dv):
+@torch.no_grad()
+def evaluate_epoch(model, loader, scaler_dv, device):
     model.eval()
-    total_mse = total_mae = n_samples = 0
+    dv_std = torch.tensor(scaler_dv.scale_[0], dtype=torch.float32, device=device)
+    dv_mean = torch.tensor(scaler_dv.mean_[0], dtype=torch.float32, device=device)
+    sse = n = 0.0
 
-    dv_std  = torch.tensor(scaler_dv.scale_[0], dtype=torch.float32, device=DEVICE)
-    dv_mean = torch.tensor(scaler_dv.mean_[0],  dtype=torch.float32, device=DEVICE)
+    for batch in loader:
+        mask = batch["masks"].to(device) * batch["obs_mask"].to(device)
+        pred = model(batch["times_norm"].to(device),
+                     batch["amts_norm"].to(device),
+                     batch["covariates"].to(device)) * mask
+        obs = batch["dvs_norm"].to(device) * mask
+        sel = mask.bool()
+        if sel.sum() == 0:
+            continue
+        p = (pred * dv_std + dv_mean)[sel]
+        o = (obs * dv_std + dv_mean)[sel]
+        sse += ((p - o) ** 2).sum().item()
+        n += sel.sum().item()
 
-    with torch.no_grad():
-        for batch in loader:
-            tn   = batch['times_norm'].to(DEVICE)
-            an   = batch['amts_norm'].to(DEVICE)
-            dn   = batch['dvs_norm'].to(DEVICE)
-            dm_n = batch['demographics_norm'].to(DEVICE)
-            mask = batch['masks'].to(DEVICE)
-
-            pred        = model(tn, an, dm_n)
-            pred_masked = pred * mask
-            dvs_masked  = dn   * mask
-
-            po = pred_masked * dv_std + dv_mean
-            ao = dvs_masked  * dv_std + dv_mean
-            mb = mask.bool()
-
-            total_mse += (torch.mean((po[mb] - ao[mb]) ** 2).item() * mb.sum().item())
-            total_mae += (torch.mean(torch.abs(po[mb] - ao[mb])).item() * mb.sum().item())
-            n_samples  += mb.sum().item()
-
-    return total_mse / n_samples, total_mae / n_samples
+    return sse / max(n, 1)
 
 
-# 5-Fold cross-validation training loop
-def run_cv(df_trainval_n, df_original, folds, scalers):
-    scaler_amt = scalers['scaler_amt']
-    scaler_dv  = scalers['scaler_dv']
+def run_cross_validation(data, device):
+    """Train one model per fold. Returns metrics, predictions, and histories."""
+    df, df_norm, folds = data["df"], data["df_norm"], data["folds"]
+    scalers = data["scalers"]
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    all_metrics   = []
-    all_results   = []
-    all_histories = []
+    all_metrics, all_results, all_histories, all_traj = [], [], [], []
 
-    for fold_idx, (tr_ids, va_ids) in enumerate(folds):
-        print(f"\n{'═' * 65}")
-        print(f" Fold {fold_idx + 1}/{CONFIG['n_folds']} | "
-              f"Train {len(tr_ids)} / Val {len(va_ids)} patients")
-        print(f"{'═' * 65}")
+    for k, (tr_ids, va_ids) in enumerate(folds, start=1):
+        print(f"\n{'=' * 60}\n Fold {k}/{len(folds)}"
+              f" | train {len(tr_ids)} / val {len(va_ids)} patients\n{'=' * 60}")
 
-        tr_norm = df_trainval_n[df_trainval_n['ID'].isin(tr_ids)]
-        va_norm = df_trainval_n[df_trainval_n['ID'].isin(va_ids)]
-        tr_orig = df_original[df_original['ID'].isin(tr_ids)]
-        va_orig = df_original[df_original['ID'].isin(va_ids)]
+        train_dl = _loaders(df_norm, df, tr_ids, shuffle=True)
+        val_dl = _loaders(df_norm, df, va_ids, shuffle=False)
 
-        train_dl = DataLoader(PK_Dataset(tr_norm, tr_orig),
-                              batch_size=CONFIG["batch_size"], shuffle=True,
-                              collate_fn=collate_fn, num_workers=0)
-        val_dl   = DataLoader(PK_Dataset(va_norm, va_orig),
-                              batch_size=CONFIG["batch_size"], shuffle=False,
-                              collate_fn=collate_fn, num_workers=0)
+        model = PINNTwoCompartment().to(device)
+        criterion = PINNLoss(CONFIG["lambda_data"],
+                             CONFIG["lambda_physics"],
+                             CONFIG["lambda_param"])
 
-        model     = build_model()
-        criterion = PINN_PK_Loss(CONFIG["lambda_data"],
-                                 CONFIG["lambda_physics"],
-                                 CONFIG["lambda_param"])
-        optimizer = optim.AdamW(model.parameters(),
-                                lr=CONFIG["lr"],
-                                weight_decay=CONFIG["weight_decay"])
+        pk_par = [p for n, p in model.named_parameters() if n.startswith("pk_")]
+        net_par = [p for n, p in model.named_parameters() if not n.startswith("pk_")]
+        optimizer = optim.AdamW(
+            [{"params": net_par, "weight_decay": CONFIG["weight_decay"]},
+             {"params": pk_par, "weight_decay": 0.0}], lr=CONFIG["lr"])
         scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, 'min',
-            factor=CONFIG["lr_factor"], patience=CONFIG["lr_patience"],
-            min_lr=CONFIG["lr_min"])
-        es = EarlyStopping(CONFIG["es_patience"], CONFIG["es_min_delta"])
+            optimizer, "min", factor=CONFIG["lr_factor"],
+            patience=CONFIG["lr_patience"], min_lr=CONFIG["lr_min"])
+        stopper = EarlyStopping(CONFIG["es_patience"], CONFIG["es_min_delta"])
 
-        history = {"train_total": [], "train_data": [],
-                   "train_phys":  [], "train_param": [],
-                   "val_total":   []}
+        history = {"train_total": [], "train_data": [], "train_physics": [],
+                   "train_param": [], "val_mse": [], "pk_median": []}
 
-        hdr = (f"{'Epoch':>6} | {'TrTot':>8} | {'TrData':>8} | "
-               f"{'TrPhys':>8} | {'TrPar':>8} | "
-               f"{'ValMSE':>10} | {'ValMAE':>8} | {'LR':>8} | {'ES':>6}")
-        print(hdr); print("─" * len(hdr))
+        # Parameter values before any update, from the default initialization.
+        history["pk_median"].append(median_pk(model, val_dl, device))
+        print("  epoch 0 PK median: " + ", ".join(
+            f"{n}={v:.4g}" for n, v in zip(PK_NAMES, history["pk_median"][0])))
 
-        t0 = time.time()
+        start = time.time()
         for epoch in range(1, CONFIG["max_epochs"] + 1):
-            tr_tot, tr_dat, tr_phy, tr_par = train_epoch(
-                model, train_dl, criterion, optimizer, scaler_amt, scaler_dv)
-            val_mse, val_mae = evaluate_epoch(model, val_dl, scaler_dv)
+            tot, ld, lp, lpar = train_one_epoch(
+                model, train_dl, criterion, optimizer, scalers, device)
+            val_mse = evaluate_epoch(model, val_dl, scalers["dv"], device)
             scheduler.step(val_mse)
-            es(val_mse, model)
-            cur_lr = optimizer.param_groups[0]['lr']
+            stopper(val_mse, model)
 
-            history["train_total"].append(tr_tot)
-            history["train_data"].append(tr_dat)
-            history["train_phys"].append(tr_phy)
-            history["train_param"].append(tr_par)
-            history["val_total"].append(val_mse)
+            history["train_total"].append(tot)
+            history["train_data"].append(ld)
+            history["train_physics"].append(lp)
+            history["train_param"].append(lpar)
+            history["val_mse"].append(val_mse)
+            history["pk_median"].append(median_pk(model, val_dl, device))
 
             if epoch % CONFIG["print_every"] == 0 or epoch == 1:
-                def _f(v, w=8):
-                    s = f"{v:.4f}"
-                    return (s[:w - 3] + "...") if len(s) > w else s.rjust(w)
-                print(f"{epoch:>6} | {_f(tr_tot)} | {_f(tr_dat)} | "
-                      f"{_f(tr_phy)} | {_f(tr_par)} | "
-                      f"{_f(val_mse, 10)} | {_f(val_mae)} | "
-                      f"{cur_lr:.2e} | "
-                      f"{es.counter:>3}/{CONFIG['es_patience']}"
-                      f"  [{time.time() - t0:.0f}s]")
+                pk = history["pk_median"][-1]
+                print(f"  {epoch:>4} | total {tot:9.4f} | val MSE {val_mse:9.4f} "
+                      f"| CL {pk[0]:.5f} V1 {pk[1]:.3f} Q {pk[2]:.4f} V2 {pk[3]:.3f} "
+                      f"| {time.time() - start:.0f}s")
 
-            if es.early_stop:
-                print(f"\n  Early Stop @ epoch {epoch} (best={es.best_loss:.6f})")
+            if stopper.early_stop:
+                print(f"  early stop at epoch {epoch} (best {stopper.best_loss:.6f})")
                 break
 
-        all_histories.append(history)
+        traj = pd.DataFrame(np.vstack(history["pk_median"]), columns=PK_NAMES)
+        traj.insert(0, "epoch", np.arange(len(traj)))
+        traj.insert(0, "fold", k)
+        traj.to_csv(OUTPUT_DIR / f"fold_{k}_pk_trajectory.csv", index=False)
+        all_traj.append(traj)
 
-        # Save fold model
-        torch.save(model.state_dict(),
-                   OUTPUT_DIR / f"fold_{fold_idx + 1}_model.pt")
+        torch.save(model.state_dict(), OUTPUT_DIR / f"fold_{k}_model.pt")
 
-        fold_df   = predict_fold(model, val_dl, scaler_dv)
-        fold_df_t = fold_df[fold_df["TIME"] > 0]
-        metrics   = compute_metrics(fold_df_t["DV_pred"].values,
-                                    fold_df_t["DV_obs"].values)
-        print(f"\n  [Fold {fold_idx + 1}] Metrics:")
-        for k, v in metrics.items():
-            print(f"    {k:30s}: {v}")
+        fold_df = predict(model, val_dl, scalers["dv"], device)
+        fold_df = fold_df[fold_df["TIME"] > 0]
+        metrics = compute_metrics(fold_df["DV_pred"].values, fold_df["DV_obs"].values)
+        print(f"  fold {k} metrics: {metrics}")
 
         all_metrics.append(metrics)
         all_results.append(fold_df)
+        all_histories.append(history)
 
-    print("\n5-Fold CV complete.")
+    pd.concat(all_traj, ignore_index=True).to_csv(
+        OUTPUT_DIR / "pk_trajectory_all_folds.csv", index=False)
     return all_metrics, all_results, all_histories
 
 
-# Select best fold and load its model
-def select_best_model(all_metrics, all_histories):
-    best_fold_idx = int(np.argmax([m["R²"] for m in all_metrics]))
-    best_fold_r2  = all_metrics[best_fold_idx]["R²"]
-    print(f"Best fold: Fold {best_fold_idx + 1}  (Val R² = {best_fold_r2:.4f})")
-
-    from src.model import build_model
-    best_model = build_model()
-    best_model.load_state_dict(
-        torch.load(OUTPUT_DIR / f"fold_{best_fold_idx + 1}_model.pt",
-                   map_location=DEVICE))
-    best_model.eval()
-
-    # Plot training curves for best fold
-    hist   = all_histories[best_fold_idx]
-    epochs = range(1, len(hist["train_total"]) + 1)
-    best_ep = int(np.argmin(hist["val_total"])) + 1
-
-    fig, axes = plt.subplots(1, 3, figsize=(18, 5))
-    fig.suptitle(f"Training Curves — Best Fold {best_fold_idx + 1} "
-                 f"(Val R²={best_fold_r2:.4f})", fontsize=13, y=1.02)
-
-    # Total loss
-    ax = axes[0]
-    ax.plot(epochs, hist["train_total"], lw=1.5, color="steelblue",  label="Train Total")
-    ax.plot(epochs, hist["val_total"],   lw=1.5, color="darkorange", linestyle="--",
-            label="Val Total")
-    ax.axvline(best_ep, color="gray", lw=1.0, linestyle=":", label=f"Best epoch {best_ep}")
-    ax.set_title("Total Loss (Train vs Val)")
-    ax.set_xlabel("Epoch"); ax.set_yscale("log")
-    ax.legend(fontsize=9); ax.grid(alpha=0.3)
-
-    # Loss components
-    ax = axes[1]
-    ax.plot(epochs, hist["train_data"],  lw=1.5, color="steelblue", label="Data loss")
-    ax.plot(epochs, hist["train_phys"],  lw=1.5, color="coral",     label="Physics loss")
-    ax.plot(epochs, hist["train_param"], lw=1.5, color="seagreen",  label="Param loss")
-    ax.axvline(best_ep, color="gray", lw=1.0, linestyle=":")
-    ax.set_title("Train Loss Components")
-    ax.set_xlabel("Epoch"); ax.set_yscale("log")
-    ax.legend(fontsize=9); ax.grid(alpha=0.3)
-
-    # Linear scale
-    ax = axes[2]
-    ax.plot(epochs, hist["train_total"], lw=1.5, color="steelblue",  label="Train Total")
-    ax.plot(epochs, hist["val_total"],   lw=1.5, color="darkorange", linestyle="--",
-            label="Val Total")
-    ax.axvline(best_ep, color="gray", lw=1.0, linestyle=":")
-    ax.set_title("Total Loss — Linear Scale")
-    ax.set_xlabel("Epoch")
-    ax.legend(fontsize=9); ax.grid(alpha=0.3)
-
-    plt.tight_layout()
-    plt.savefig(OUTPUT_DIR / "training_curves.png", dpi=300, bbox_inches="tight")
-    plt.show()
-
-    return best_model, best_fold_idx, best_fold_r2
-
-
-# Save all artifacts needed for kernel-free inference
-def save_artifacts(best_fold_idx, best_fold_r2, all_metrics,
-                   train_ids_all, test_ids, folds, scalers):
-    # Scalers
-    with open(OUTPUT_DIR / 'scalers.pkl', 'wb') as f:
-        pickle.dump(scalers, f)
-
-    # Train/test split info
-    split_info = {
-        'train_ids_all': train_ids_all,
-        'test_ids':      list(test_ids),
-        'folds':         folds,
-        'best_fold_idx': best_fold_idx,
-        'best_fold_r2':  float(best_fold_r2),
-    }
-    with open(OUTPUT_DIR / 'split_info.json', 'w') as f:
-        json.dump(split_info, f, indent=2)
-
-    # CV metrics
-    with open(OUTPUT_DIR / 'all_metrics.pkl', 'wb') as f:
-        pickle.dump(all_metrics, f)
-
-    # Best model copy
-    shutil.copy(OUTPUT_DIR / f'fold_{best_fold_idx + 1}_model.pt',
-                OUTPUT_DIR / 'best_model.pt')
-
-    print(f"Artifacts saved to {OUTPUT_DIR}")
-
-
-# Load saved artifacts for inference without retraining
-def load_artifacts():
-    import pickle, json
-    with open(OUTPUT_DIR / 'scalers.pkl', 'rb') as f:
-        scalers = pickle.load(f)
-    with open(OUTPUT_DIR / 'split_info.json', 'r') as f:
-        split_info = json.load(f)
-    with open(OUTPUT_DIR / 'all_metrics.pkl', 'rb') as f:
-        all_metrics = pickle.load(f)
-
-    best_fold_idx = split_info['best_fold_idx']
-
-    from src.model import build_model
-    best_model = build_model()
-    best_model.load_state_dict(
-        torch.load(OUTPUT_DIR / 'best_model.pt', map_location=DEVICE))
-    best_model.eval()
-
-    print(f"Artifacts loaded. Best fold: Fold {best_fold_idx + 1} "
-          f"(R²={split_info['best_fold_r2']:.4f})")
-    return best_model, scalers, split_info, all_metrics
+def select_best_fold(all_metrics, device):
+    """Load the fold model with the highest validation R-squared."""
+    best = int(np.argmax([m["R2"] for m in all_metrics]))
+    model = PINNTwoCompartment().to(device)
+    model.load_state_dict(torch.load(
+        OUTPUT_DIR / f"fold_{best + 1}_model.pt", map_location=device))
+    model.eval()
+    print(f"Best fold: {best + 1} (validation R2 = {all_metrics[best]['R2']:.4f})")
+    return model, best

@@ -1,39 +1,57 @@
-import numpy as np
+"""Distribution of the individual PK parameters across test patients."""
+
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib.ticker import MaxNLocator, ScalarFormatter
-from src.config import OUTPUT_DIR
 
-NONMEM_POP = {"CL": 0.00762, "V1": 4.27, "Q": 0.0171, "V2": 5.44}
-UNITS       = {"CL": "L/h",   "V1": "L",  "Q": "L/h",  "V2": "L"}
+from src.config import NLME_TYPICAL
+
+UNITS = {"CL": "L/h", "V1": "L", "Q": "L/h", "V2": "L"}
+PANELS = {"CL": "(a)", "V1": "(b)", "Q": "(c)", "V2": "(d)"}
+LEGEND_LOC = {"CL": "upper left", "V1": "upper right",
+              "Q": "upper left", "V2": "upper right"}
+NUMFMT = {"CL": ".4f", "V1": ".2f", "Q": ".4f", "V2": ".2f"}
 
 
-# PK parameter distribution (2x2 panel) vs NONMEM population values
-def plot_pk_distribution(result_df, title="PK Parameter Distribution",
-                         save_name="pk_distribution.png"):
-    pat_pk   = result_df.groupby("ID")[["CL", "V1", "Q", "V2"]].first()
-    fig, axes = plt.subplots(2, 2, figsize=(10, 8))
-    fig.suptitle(title, fontsize=15, y=1.02)
+def plot_pk_distribution(result_df, save_path=None):
+    """Histogram per parameter with the median and the NLME typical value."""
+    per_patient = result_df.groupby("ID")[["CL", "V1", "Q", "V2"]].first()
+    fig, axes = plt.subplots(2, 2, figsize=(11, 8.5))
 
-    for ax, param in zip(axes.flatten(), ["CL", "V1", "Q", "V2"]):
-        vals = pat_pk[param].values
+    for ax, name in zip(axes.flatten(), ["CL", "V1", "Q", "V2"]):
+        vals = per_patient[name].values
+        med = np.median(vals)
+        f = NUMFMT[name]
+
         ax.hist(vals, bins=60, color="steelblue", alpha=0.7, edgecolor="white")
-        ax.axvline(NONMEM_POP[param], color="red", lw=2.5, linestyle="--",
-                   label=f"NONMEM\n{NONMEM_POP[param]:.5f}")
-        ax.axvline(np.mean(vals), color="orange", lw=2.5,
-                   label=f"PINN mean\n{np.mean(vals):.5f}")
-        ax.set_xlabel(f"{param} ({UNITS[param]})", fontsize=10)
-        ax.set_ylabel("Count")
-        ax.set_title(f"Individual {param}")
-        ax.legend(fontsize=8)
+        ax.axvline(NLME_TYPICAL[name], color="red", lw=2.5, linestyle="--",
+                   label=f"NLME estimate\n{NLME_TYPICAL[name]:{f}}")
+        ax.axvline(med, color="orange", lw=2.5,
+                   label=f"PINN median\n{med:{f}}")
+        ax.set_xlabel(f"{name} ({UNITS[name]})", fontsize=14)
+        ax.set_ylabel("Count", fontsize=14)
+        ax.set_title(f"{PANELS[name]} {name}", fontsize=15,
+                     loc="left", fontweight="bold")
+        ax.tick_params(axis="both", labelsize=12)
+        ax.legend(fontsize=11, loc=LEGEND_LOC[name], frameon=True,
+                  framealpha=0.8, facecolor="white", edgecolor="0.8")
 
-        # Scientific notation for small-range parameters
-        if param in ["CL", "Q"]:
+        if name in ("CL", "Q"):
             ax.xaxis.set_major_locator(MaxNLocator(nbins=5))
-            fmt = ScalarFormatter(useMathText=True)
-            fmt.set_scientific(True); fmt.set_powerlimits((0, 0))
-            ax.xaxis.set_major_formatter(fmt)
+            sci = ScalarFormatter(useMathText=True)
+            sci.set_scientific(True)
+            sci.set_powerlimits((0, 0))
+            ax.xaxis.set_major_formatter(sci)
+            ax.xaxis.get_offset_text().set_fontsize(12)
 
     plt.tight_layout()
-    plt.savefig(OUTPUT_DIR / save_name, dpi=300, bbox_inches='tight')
+    if save_path:
+        plt.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.show()
-    print(f"Saved → {OUTPUT_DIR / save_name}")
+
+    print(f"{'Param':<6}{'PINN median':>14}{'NLME':>12}{'ratio':>9}")
+    for name in ["CL", "V1", "Q", "V2"]:
+        med = np.median(per_patient[name].values)
+        f = NUMFMT[name]
+        print(f"{name:<6}{med:>14{f}}{NLME_TYPICAL[name]:>12{f}}"
+              f"{med / NLME_TYPICAL[name]:>9.3f}")

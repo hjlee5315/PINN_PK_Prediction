@@ -1,84 +1,99 @@
+"""Metrics, early stopping, and prediction helpers."""
+
 import numpy as np
 import pandas as pd
 import torch
-from scipy.stats import pearsonr
-from src.config import DEVICE
 
 
-# Concordance correlation coefficient
+class EarlyStopping:
+
+    def __init__(self, patience=50, min_delta=1e-6):
+        self.patience = patience
+        self.min_delta = min_delta
+        self.best_loss = None
+        self.counter = 0
+        self.best_weights = None
+        self.early_stop = False
+
+    def __call__(self, val_loss, model):
+        if self.best_loss is None or val_loss < self.best_loss - self.min_delta:
+            self.best_loss = val_loss
+            self.counter = 0
+            self.best_weights = {k: v.cpu().clone()
+                                 for k, v in model.state_dict().items()}
+        else:
+            self.counter += 1
+            if self.counter >= self.patience:
+                self.early_stop = True
+                if self.best_weights:
+                    model.load_state_dict(self.best_weights)
+
+
 def concordance_correlation(y_true, y_pred):
-    mu_t = np.mean(y_true); mu_p = np.mean(y_pred)
-    var_t = np.var(y_true); var_p = np.var(y_pred)
-    cov   = np.mean((y_true - mu_t) * (y_pred - mu_p))
+    mu_t, mu_p = np.mean(y_true), np.mean(y_pred)
+    var_t, var_p = np.var(y_true), np.var(y_pred)
+    cov = np.mean((y_true - mu_t) * (y_pred - mu_p))
     return (2 * cov) / (var_t + var_p + (mu_t - mu_p) ** 2)
 
 
-# Compute prediction metrics (MSE, MAE, RMSE, R², bias, MAPE, Pearson r, CCC)
 def compute_metrics(y_pred, y_true):
-    p = y_pred.flatten(); t = y_true.flatten()
-    mask = t > 0; p, t = p[mask], t[mask]
+    """Metrics on the original concentration scale, observations only.
 
-    mse   = float(np.mean((p - t) ** 2))
-    mae   = float(np.mean(np.abs(p - t)))
-    rmse  = float(np.sqrt(mse))
-    r2    = float(np.corrcoef(p, t)[0, 1] ** 2)
-    bias  = float(np.mean((p - t) / t) * 100)
-    mape  = float(np.mean(np.abs(p - t) / t) * 100)
-    pr, _ = pearsonr(p, t)
-    ccc   = concordance_correlation(t, p)
+    r2 is the coefficient of determination, 1 - SSE / SST.
+    pearson_r2 is the squared Pearson correlation coefficient. The two
+    differ whenever the predictions are biased, and they are reported
+    separately so that the quantity used in any table is unambiguous.
+    """
+    p, t = np.asarray(y_pred).flatten(), np.asarray(y_true).flatten()
+    keep = t > 0
+    p, t = p[keep], t[keep]
+
+    sse = float(np.sum((p - t) ** 2))
+    sst = float(np.sum((t - t.mean()) ** 2))
+    corr = float(np.corrcoef(p, t)[0, 1])
 
     return {
-        "MSE (mg/L)²":            round(mse,  4),
-        "MAE (mg/L)":             round(mae,  4),
-        "RMSE (mg/L)":            round(rmse, 4),
-        "R²":                     round(r2,   4),
-        "Prediction Bias (MPE%)": round(bias, 2),
-        "MAPE (%)":               round(mape, 2),
-        "Pearson r":              round(float(pr), 4),
-        "CCC":                    round(ccc,  4),
-        "N":                      int(np.sum(mask)),
+        "MAE": round(float(np.mean(np.abs(p - t))), 4),
+        "RMSE": round(float(np.sqrt(sse / len(t))), 4),
+        "MAPE": round(float(np.mean(np.abs(p - t) / t) * 100), 2),
+        "MPE": round(float(np.mean((p - t) / t) * 100), 2),  # positive = overprediction
+        "R2": round(1.0 - sse / sst, 4),
+        "pearson_r2": round(corr ** 2, 4),
+        "CCC": round(float(concordance_correlation(t, p)), 4),
+        "N": int(len(t)),
     }
 
 
-# Generate predictions DataFrame from a DataLoader
-def predict_fold(model, loader, scaler_dv):
-    dv_std  = torch.tensor(scaler_dv.scale_[0], dtype=torch.float32, device=DEVICE)
-    dv_mean = torch.tensor(scaler_dv.mean_[0],  dtype=torch.float32, device=DEVICE)
+@torch.no_grad()
+def predict(model, loader, scaler_dv, device):
+    """Return a frame of observations, predictions, and PK parameters."""
+    dv_std = torch.tensor(scaler_dv.scale_[0], dtype=torch.float32, device=device)
+    dv_mean = torch.tensor(scaler_dv.mean_[0], dtype=torch.float32, device=device)
     model.eval()
     rows = []
 
-    with torch.no_grad():
-        for batch in loader:
-            tn    = batch['times_norm'].to(DEVICE)
-            an    = batch['amts_norm'].to(DEVICE)
-            dm_n  = batch['demographics_norm'].to(DEVICE)
-            dm_o  = batch['demographics_orig'].to(DEVICE)
-            mask  = batch['masks'].cpu().numpy().astype(bool)
-            to_np = batch['times_orig'].numpy()
-            dv_np = batch['dvs_orig'].numpy()
-            pids  = batch['patient_ids']
+    for batch in loader:
+        pred = model(batch["times_norm"].to(device),
+                     batch["amts_norm"].to(device),
+                     batch["covariates"].to(device))
+        conc = (pred * dv_std + dv_mean).cpu().numpy()
+        cl, v1, q, v2, *_ = model.predict_pk_params(batch["covariates"].to(device))
+        cl, v1 = cl.cpu().numpy(), v1.cpu().numpy()
+        q, v2 = q.cpu().numpy(), v2.cpu().numpy()
 
-            pred   = model(tn, an, dm_n)
-            conc_o = (pred * dv_std + dv_mean).cpu().numpy()
+        mask = batch["masks"].numpy().astype(bool)
+        times = batch["times_orig"].numpy()
+        obs = batch["dvs_orig"].numpy()
 
-            CL, V1, Q, V2, *_ = model.predict_pk_params(dm_o)
-            CL_np = CL.cpu().numpy()
-            V1_np = V1.cpu().numpy()
-            Q_np  = Q.cpu().numpy()
-            V2_np = V2.cpu().numpy()
-
-            for i, pid in enumerate(pids):
-                for t in range(pred.shape[1]):
-                    if mask[i, t, 0]:
-                        rows.append({
-                            "ID":      pid,
-                            "TIME":    float(to_np[i, t, 0]),
-                            "DV_obs":  float(dv_np[i, t, 0]),
-                            "DV_pred": float(conc_o[i, t, 0]),
-                            "CL":      float(CL_np[i]),
-                            "V1":      float(V1_np[i]),
-                            "Q":       float(Q_np[i]),
-                            "V2":      float(V2_np[i]),
-                        })
-
+        for i, pid in enumerate(batch["patient_ids"]):
+            for t in range(pred.shape[1]):
+                if mask[i, t, 0] and obs[i, t, 0] > 0:
+                    rows.append({
+                        "ID": pid,
+                        "TIME": float(times[i, t, 0]),
+                        "DV_obs": float(obs[i, t, 0]),
+                        "DV_pred": float(conc[i, t, 0]),
+                        "CL": float(cl[i]), "V1": float(v1[i]),
+                        "Q": float(q[i]), "V2": float(v2[i]),
+                    })
     return pd.DataFrame(rows)

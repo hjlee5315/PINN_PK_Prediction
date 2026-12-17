@@ -1,88 +1,137 @@
-import pandas as pd
+"""Entry point for the PINN pharmacokinetic analysis.
+
+    python main.py --stage all
+
+Stages
+    train     five-fold cross-validation and test-set evaluation
+    evaluate  goodness-of-fit, parameter distribution, SHAP, permutation
+    simulate  exposure under eight dosing regimens
+    all       every stage in order
+"""
+
+import argparse
+
 import numpy as np
+import pandas as pd
+import torch
 from torch.utils.data import DataLoader
-from src.config import CONFIG, OUTPUT_DIR, DEVICE
-from src.dataset import (load_and_preprocess, stratified_split,
-                          PK_Dataset, collate_fn)
-from src.train import (run_cv, select_best_model,
-                        save_artifacts, load_artifacts)
-from src.utils import compute_metrics, predict_fold
-from evaluate.gof           import plot_gof_wres
+
+from evaluate import covariate_effects as ce
+from evaluate import simulation as sim
+from evaluate.gof import plot_diagnostics
+from evaluate.permutation import run_permutation
 from evaluate.pk_distribution import plot_pk_distribution
-from evaluate.shap_analysis import compute_shap_values, plot_shap_summary
-from evaluate.permutation   import permutation_importance, plot_permutation_importance
+from evaluate.shap_analysis import run_shap
+from src.config import CONFIG, DATA_PATH, OUTPUT_DIR, SEED
+from src.dataset import PKDataset, collate_fn, load_and_split
+from src.train import run_cross_validation, select_best_fold
+from src.utils import compute_metrics, predict
 
 
-def train_pipeline():
-    # Data loading and preprocessing
-    df, df_normalized, scalers = load_and_preprocess("path/to/dataset.csv")
-
-    # Stratified train/test split and fold construction
-    (train_ids_all, test_ids,
-     df_trainval, df_test_orig,
-     df_trainval_n, df_test_n,
-     folds) = stratified_split(df, df_normalized, scalers)
-
-    # 5-Fold cross-validation
-    all_metrics, all_results, all_histories = run_cv(
-        df_trainval_n, df, folds, scalers)
-
-    # Best fold selection
-    best_model, best_fold_idx, best_fold_r2 = select_best_model(
-        all_metrics, all_histories)
-
-    # Save all artifacts
-    save_artifacts(best_fold_idx, best_fold_r2, all_metrics,
-                   train_ids_all, test_ids, folds, scalers)
-
-    return (best_model, scalers, test_ids,
-            df_test_n, df_test_orig, df, all_results)
+def set_seed(seed=SEED):
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
-def evaluate_pipeline(best_model, scalers, test_ids,
-                      df_test_n, df_test_orig, df_original, all_results):
-    scaler_dv = scalers['scaler_dv']
+def test_loader(data):
+    ds = PKDataset(data["df_norm"][data["df_norm"]["ID"].isin(data["test_ids"])],
+                   data["df"][data["df"]["ID"].isin(data["test_ids"])])
+    return DataLoader(ds, batch_size=CONFIG["batch_size"], shuffle=False,
+                      collate_fn=collate_fn, num_workers=0)
 
-    # Test set prediction
-    test_ds = PK_Dataset(df_test_n, df_test_orig)
-    test_dl = DataLoader(test_ds, batch_size=CONFIG["batch_size"],
-                         shuffle=False, collate_fn=collate_fn, num_workers=0)
-    test_df   = predict_fold(best_model, test_dl, scaler_dv)
-    test_df_t = test_df[test_df["TIME"] > 0]
 
-    print("\nTest Set Metrics:")
-    for k, v in compute_metrics(test_df_t["DV_pred"].values,
-                                test_df_t["DV_obs"].values).items():
-        print(f"  {k:30s}: {v}")
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--stage", default="all",
+                        choices=["train", "evaluate", "simulate", "all"])
+    parser.add_argument("--data", default=str(DATA_PATH))
+    args = parser.parse_args()
 
-    # Save predictions
-    test_df.to_csv(OUTPUT_DIR / "test_predictions.csv", index=False)
+    set_seed()
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
 
-    # Evaluation plots
-    all_cv_df = pd.concat(all_results, ignore_index=True)
+    data = load_and_split(args.data)
+    loader = test_loader(data)
+    egfr_median = float(data["df"]["EGFR"].median())
 
-    plot_gof_wres(test_df, save_name="gof_wres.png")
-    plot_pk_distribution(test_df, save_name="pk_distribution.png")
+    # ── Training ─────────────────────────────────────────────────────────
+    if args.stage in ("train", "all"):
+        metrics, fold_results, _ = run_cross_validation(data, device)
+        cv = pd.DataFrame(metrics)
+        cv.index = [f"fold {i}" for i in range(1, len(cv) + 1)]
+        cv.loc["mean"] = cv.mean(numeric_only=True)
+        cv.to_csv(OUTPUT_DIR / "cv_metrics.csv")
+        print("\nCross-validation metrics\n" + cv.round(4).to_string())
 
-    # SHAP analysis
-    (shap_CL, shap_V1, shap_Q, shap_V2, shap_conc,
-     val_cov_orig, val_cov_norm) = compute_shap_values(
-        best_model, test_ids, df_original, df_test_n, scaler_dv)
-    plot_shap_summary(shap_CL, shap_V1, shap_Q, shap_V2, shap_conc,
-                      val_cov_orig, val_cov_norm)
+        pd.concat(fold_results, ignore_index=True).to_csv(
+            OUTPUT_DIR / "cv_predictions.csv", index=False)
 
-    # Permutation importance
-    importance_df = permutation_importance(best_model, test_dl, scaler_dv)
-    plot_permutation_importance(importance_df)
+        model, _ = select_best_fold(metrics, device)
+        test_df = predict(model, loader, data["scalers"]["dv"], device)
+        test_df = test_df[test_df["TIME"] > 0]
+        test_df.to_csv(OUTPUT_DIR / "test_predictions.csv", index=False)
+        print("Test metrics: "
+              f"{compute_metrics(test_df['DV_pred'].values, test_df['DV_obs'].values)}")
 
-    return test_df
+    # ── Evaluation ───────────────────────────────────────────────────────
+    if args.stage in ("evaluate", "all"):
+        if args.stage == "evaluate":
+            metrics = pd.read_csv(OUTPUT_DIR / "cv_metrics.csv",
+                                  index_col=0).iloc[:-1].to_dict("records")
+            model, _ = select_best_fold(metrics, device)
+            test_df = pd.read_csv(OUTPUT_DIR / "test_predictions.csv")
+
+        plot_diagnostics(test_df, save_path=OUTPUT_DIR / "diagnostics.png")
+        plot_pk_distribution(test_df, save_path=OUTPUT_DIR / "pk_distribution.png")
+        run_shap(model, data["df_norm"], data["test_ids"],
+                 data["scalers"]["dv"], device,
+                 save_path=OUTPUT_DIR / "shap_summary.png")
+        run_permutation(model, loader, data["scalers"]["dv"], device,
+                        save_path=OUTPUT_DIR / "permutation_importance.png")
+
+        fold_models = ce.load_fold_models(device)
+        ref = ce.reference_values(fold_models, data["scalers"]["continuous"],
+                                  egfr_median, device)
+        print("\nPK parameters at the reference covariates\n" + ref.to_string())
+        eff = ce.covariate_effects(fold_models, data["scalers"]["continuous"],
+                                   egfr_median, device)
+        print("\nCovariate effects\n" + eff.to_string(index=False))
+        print("\nConvergence from the default initialization\n"
+              + ce.convergence_record().round(5).to_string(index=False))
+
+    # ── Simulation ───────────────────────────────────────────────────────
+    if args.stage in ("simulate", "all"):
+        fold_models = ce.load_fold_models(device)
+        grid = sim.build_grid(fold_models, data["scalers"]["continuous"],
+                              egfr_median, device)
+        grid.to_csv(OUTPUT_DIR / "simulation_grid.csv", index=False)
+
+        simulated = sim.simulate(grid)
+        trough = sim.summarize(simulated, "Ctrough_ss", sim.MEC, "below")
+        cavg = sim.summarize(simulated, "Cavg_first", sim.CAVG_REFERENCE, "above")
+        trough.to_csv(OUTPUT_DIR / "summary_ctrough_ss.csv", index=False)
+        cavg.to_csv(OUTPUT_DIR / "summary_cavg_first.csv", index=False)
+
+        print(f"\nSteady-state trough concentration, "
+              f"subpopulations below {sim.MEC} ug/mL\n"
+              + trough.to_string(index=False))
+        print(f"\nAverage concentration over the first interval, "
+              f"subpopulations above {sim.CAVG_REFERENCE} ug/mL\n"
+              + cavg.to_string(index=False))
+
+        sim.boxplot(simulated, "Ctrough_ss", sim.MEC,
+                    "Steady-state trough concentration (ug/mL)",
+                    "ctrough_ss.png")
+        sim.boxplot(simulated, "Cavg_first", sim.CAVG_REFERENCE,
+                    "Average concentration, first interval (ug/mL)",
+                    "cavg_first.png")
+
+    print(f"\nOutputs written to {OUTPUT_DIR}")
 
 
 if __name__ == "__main__":
-    # ── Option A: Full pipeline (train + evaluate) ────────────────
-    (best_model, scalers, test_ids,
-     df_test_n, df_test_orig, df_original, all_results) = train_pipeline()
-
-    evaluate_pipeline(best_model, scalers, test_ids,
-                      df_test_n, df_test_orig, df_original, all_results)
-
+    main()

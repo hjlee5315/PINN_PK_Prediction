@@ -1,120 +1,77 @@
-import numpy as np
-import torch
+"""Permutation importance of the covariates.
+
+One covariate is shuffled among the patients within each evaluation batch
+while time and dose stay unchanged. The reported importance is the increase
+in test RMSE, averaged over five permutations.
+"""
+
 import matplotlib.pyplot as plt
-from src.config import DEVICE, SEED, OUTPUT_DIR
+import numpy as np
+import pandas as pd
+import torch
 
-COV_COLS_PI = ['BW', 'EGFR', 'SEX', 'BPS', 'RAAS']
+from src.config import COVARIATES, SEED
 
 
-# Baseline RMSE computation
-def _compute_rmse(model, loader, scaler_dv):
-    dv_std  = torch.tensor(scaler_dv.scale_[0], dtype=torch.float32, device=DEVICE)
-    dv_mean = torch.tensor(scaler_dv.mean_[0],  dtype=torch.float32, device=DEVICE)
+@torch.no_grad()
+def _rmse(model, loader, scaler_dv, device, shuffle_index=None, generator=None):
+    dv_std = torch.tensor(scaler_dv.scale_[0], dtype=torch.float32, device=device)
+    dv_mean = torch.tensor(scaler_dv.mean_[0], dtype=torch.float32, device=device)
     model.eval()
-    sum_sq = torch.tensor(0.0, device=DEVICE)
-    n_obs  = torch.tensor(0,   device=DEVICE)
+    sse = n = 0.0
 
-    with torch.no_grad():
-        for batch in loader:
-            tn   = batch['times_norm'].to(DEVICE)
-            an   = batch['amts_norm'].to(DEVICE)
-            dm_n = batch['demographics_norm'].to(DEVICE)
-            dv_o = batch['dvs_orig'].to(DEVICE)
-            mask = batch['masks'].to(DEVICE)
+    for batch in loader:
+        cov = batch["covariates"].to(device)
+        if shuffle_index is not None:
+            perm = torch.randperm(cov.shape[0], generator=generator, device=device)
+            cov = cov.clone()
+            cov[:, shuffle_index] = cov[perm, shuffle_index]
 
-            pred   = model(tn, an, dm_n)
-            pred_o = pred * dv_std + dv_mean
-            m      = mask.bool()
-            sum_sq += ((pred_o[m] - dv_o[m]) ** 2).sum()
-            n_obs  += m.sum()
+        pred = model(batch["times_norm"].to(device),
+                     batch["amts_norm"].to(device), cov)
+        pred = pred * dv_std + dv_mean
+        obs = batch["dvs_orig"].to(device)
+        # Restrict to observation records, matching the reported test RMSE.
+        sel = (batch["masks"].to(device) * batch["obs_mask"].to(device)).bool()
+        sse += ((pred[sel] - obs[sel]) ** 2).sum().item()
+        n += sel.sum().item()
 
-    return torch.sqrt(sum_sq / n_obs.clamp(min=1)).item()
-
-
-# Covariate permutation feature importance (ΔRMSE)
-def permutation_importance(model, loader, scaler_dv,
-                           cov_cols=COV_COLS_PI,
-                           n_repeats=5, random_state=SEED):
-    rng = torch.Generator(device=DEVICE)
-    rng.manual_seed(random_state)
-    model.eval()
-
-    dv_std  = torch.tensor(scaler_dv.scale_[0], dtype=torch.float32, device=DEVICE)
-    dv_mean = torch.tensor(scaler_dv.mean_[0],  dtype=torch.float32, device=DEVICE)
-
-    base_rmse = _compute_rmse(model, loader, scaler_dv)
-    print(f"Baseline RMSE: {base_rmse:.4f} mg/L")
-
-    importances = {cov: [] for cov in cov_cols}
-
-    for cov_idx, cov_name in enumerate(cov_cols):
-        print(f"  [{cov_idx + 1}/{len(cov_cols)}] Shuffling '{cov_name}' ...")
-
-        for _ in range(n_repeats):
-            sum_sq = torch.tensor(0.0, device=DEVICE)
-            n_obs  = torch.tensor(0,   device=DEVICE)
-
-            with torch.no_grad():
-                for batch in loader:
-                    tn   = batch['times_norm'].to(DEVICE)
-                    an   = batch['amts_norm'].to(DEVICE)
-                    dm_n = batch['demographics_norm'].to(DEVICE)
-                    dv_o = batch['dvs_orig'].to(DEVICE)
-                    mask = batch['masks'].to(DEVICE)
-
-                    B       = dm_n.shape[0]
-                    perm    = torch.randperm(B, generator=rng, device=DEVICE)
-                    dm_shuf = dm_n.clone()
-                    dm_shuf[:, cov_idx] = dm_n[perm, cov_idx]
-
-                    pred   = model(tn, an, dm_shuf)
-                    pred_o = pred * dv_std + dv_mean
-                    m      = mask.bool()
-                    sum_sq += ((pred_o[m] - dv_o[m]) ** 2).sum()
-                    n_obs  += m.sum()
-
-            shuf_rmse = torch.sqrt(sum_sq / n_obs.clamp(min=1)).item()
-            importances[cov_name].append(shuf_rmse - base_rmse)
-
-    import pandas as pd
-    imp_mean     = {c: float(np.mean(v)) for c, v in importances.items()}
-    importance_df = pd.DataFrame({
-        'Feature':            list(imp_mean.keys()),
-        'Importance (ΔRMSE)': list(imp_mean.values()),
-    }).sort_values('Importance (ΔRMSE)', ascending=False).reset_index(drop=True)
-
-    print("\nPermutation Importance (ΔRMSE ↑ = more important):")
-    print(importance_df.to_string(index=False))
-    return importance_df
+    return float(np.sqrt(sse / max(n, 1)))
 
 
-# Permutation importance bar chart
-def plot_permutation_importance(importance_df,
-                                title="(b) Permutation Importance — PINN",
-                                save_name="permutation_importance.png"):
-    df_plot   = importance_df.sort_values('Importance (ΔRMSE)', ascending=True)
-    vals      = df_plot['Importance (ΔRMSE)'].values
-    norm_vals = (vals - vals.min()) / (vals.max() - vals.min() + 1e-8)
-    colors    = plt.cm.Blues(0.35 + 0.55 * norm_vals)
+def run_permutation(model, loader, scaler_dv, device,
+                    n_repeats=5, save_path=None):
+    generator = torch.Generator(device=device)
+    generator.manual_seed(SEED)
 
+    baseline = _rmse(model, loader, scaler_dv, device)
+    print(f"Baseline RMSE: {baseline:.4f} ug/mL")
+
+    importance = {}
+    for i, name in enumerate(COVARIATES):
+        deltas = [_rmse(model, loader, scaler_dv, device, i, generator) - baseline
+                  for _ in range(n_repeats)]
+        importance[name] = float(np.mean(deltas))
+
+    df = (pd.DataFrame({"Feature": list(importance),
+                        "Importance": list(importance.values())})
+          .sort_values("Importance", ascending=False).reset_index(drop=True))
+    print(df.to_string(index=False))
+
+    plot_df = df.sort_values("Importance", ascending=True)
     fig, ax = plt.subplots(figsize=(8, 5))
-    bars = ax.barh(df_plot['Feature'], vals, color=colors,
-                   edgecolor='grey', linewidth=0.5, height=0.55)
-
-    for bar, val in zip(bars, vals):
-        ax.text(bar.get_width() + vals.max() * 0.025,
+    bars = ax.barh(plot_df["Feature"], plot_df["Importance"],
+                   color="steelblue", alpha=0.8)
+    for bar, val in zip(bars, plot_df["Importance"]):
+        ax.text(bar.get_width() + abs(bar.get_width()) * 0.02,
                 bar.get_y() + bar.get_height() / 2,
-                f'{val:.4f}', va='center', ha='left', fontsize=10)
-
-    ax.axvline(0, color='black', lw=0.8, linestyle='--', alpha=0.6)
-    ax.set_xlabel('Feature Importance (Δ RMSE, mg/L)', fontsize=11)
-    ax.set_ylabel('Covariate', fontsize=11)
-    ax.set_title(title, fontsize=16)
-    ax.set_xlim(right=vals.max() * 1.18)
-    ax.spines['top'].set_visible(False)
-    ax.spines['right'].set_visible(False)
-
+                f"{val:.2f}", va="center", fontsize=9)
+    ax.axvline(0, color="black", lw=0.8, linestyle="--")
+    ax.set_xlabel("Increase in RMSE (ug/mL)", fontsize=11)
+    ax.set_ylabel("Covariate", fontsize=11)
+    ax.set_xlim(right=plot_df["Importance"].max() * 1.15)
     plt.tight_layout()
-    plt.savefig(OUTPUT_DIR / save_name, dpi=300, bbox_inches='tight')
+    if save_path:
+        plt.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.show()
-    print(f"Saved → {OUTPUT_DIR / save_name}")
+    return df
